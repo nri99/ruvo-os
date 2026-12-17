@@ -15,7 +15,8 @@ Local git repo only. Not on GitHub yet: ask the owner before creating the repo.
   `build/ruvo-os.ova` (3.8 GB with the 4B model). Provisioning takes about 4 minutes on the owner's PC.
 - `test.sh` imports the `.ova` as a separate VM on host port 4790, boots it and checks that the sign-in page loads,
   `/` redirects a browser to `/login`, and the API needs a password.
-- First full build and a manual check of an imported copy worked: Ruvo answered through the port forward.
+- Verified 2026-12-17: the build's engine check answered "Paris" with Qwen3.5 4B on the CPU; test.sh passed (Ruvo
+  answered 25 seconds after the imported copy booted).
 - README, MIT license.
 
 ## Next
