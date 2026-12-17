@@ -1,0 +1,149 @@
+#cloud-config
+# Ruvo OS: provisions a Debian 13 cloud image once, at build time, then powers off.
+# build.sh replaces @RUVO_MODEL@ and @NODE_VERSION@ before making the seed disk.
+hostname: ruvo
+timezone: UTC
+users:
+  - name: ruvo
+    gecos: Ruvo
+    shell: /bin/bash
+    lock_passwd: true
+package_update: true
+packages:
+  # Base tools, the forwarder that lets the host reach Ruvo, and what the llama.cpp Vulkan build needs to load
+  # (the Vulkan loader and OpenMP). No Vulkan driver: a VM has no GPU, and without one llama.cpp runs on the CPU
+  # instead of Mesa's much slower software GPU. Chromium's libraries come from Playwright below.
+  - sudo
+  - git
+  - curl
+  - ca-certificates
+  - xz-utils
+  - python3
+  - socat
+  - libvulkan1
+  - libgomp1
+write_files:
+  - path: /usr/local/sbin/ruvo-provision.sh
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Runs once at build time. Every step is logged to /var/log/ruvo-provision.log; the build reads the last line.
+      set -euo pipefail
+      exec >>/var/log/ruvo-provision.log 2>&1
+      echo "== provision start $(date -u +%FT%TZ)"
+      NODE=v@NODE_VERSION@
+      TAR=node-$NODE-linux-x64.tar.xz
+      cd /tmp
+      curl -fsSL "https://nodejs.org/dist/$NODE/$TAR" -o "$TAR"
+      curl -fsSL "https://nodejs.org/dist/$NODE/SHASUMS256.txt" | grep "  $TAR\$" | sha256sum -c -
+      tar -xJf "$TAR" -C /usr/local --strip-components=1 --exclude CHANGELOG.md --exclude LICENSE --exclude README.md
+      rm "$TAR"
+      node -v
+      # Ruvo's own installer, as the ruvo user: clone, npm ci, browser, engine and the starter model. No start.
+      sudo -u ruvo -H env RUVO_MODEL=@RUVO_MODEL@ RUVO_NO_START=1 bash -c 'curl -fsSL https://raw.githubusercontent.com/nri99/ruvo/main/scripts/install.sh | bash'
+      # Chromium's system libraries (root only); Playwright knows the exact list for this Debian.
+      cd /home/ruvo/ruvo && npx --yes playwright install-deps chromium
+      # Ruvo listens on 127.0.0.1 only. It runs on 4778 and socat forwards 0.0.0.0:4777 to it, so VirtualBox can
+      # forward the host's localhost:4777 in; "proxyPorts" tells Ruvo requests addressed to 4777 are fine.
+      sudo -u ruvo mkdir -p /home/ruvo/ruvo/data
+      sudo -u ruvo node -e '
+        const fs = require("fs"), f = "/home/ruvo/ruvo/data/settings.json";
+        let s = {}; try { s = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+        fs.writeFileSync(f, JSON.stringify({ ...s, port: 4778, proxyPorts: [4777, 4779] }, null, 2) + "\n");'
+      # Checks: every library the engine and Chromium load is present, and the engine answers with the model (on
+      # the CPU, as it will for users).
+      cd /home/ruvo/ruvo
+      missing=$(ldd engine/llama.cpp/llama-server engine/llama.cpp/*.so /home/ruvo/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | grep 'not found' | sort -u || true)
+      [ -z "$missing" ] || { echo "Missing libraries:"; echo "$missing"; exit 1; }
+      echo "Libraries for the engine and Chromium: all present"
+      model_file=$(ls models/*.gguf 2>/dev/null | head -1 || true)
+      if [ -n "$model_file" ]; then
+        sudo -u ruvo engine/llama.cpp/llama-server -m "$model_file" --host 127.0.0.1 --port 8099 -c 2048 >/tmp/engine-check.log 2>&1 &
+        engine=$!
+        for i in $(seq 150); do curl -fs http://127.0.0.1:8099/health >/dev/null 2>&1 && break; sleep 2; done
+        curl -fsS http://127.0.0.1:8099/completion -d '{"prompt":"The capital of France is","n_predict":8}' \
+          | python3 -c 'import json,sys; print("Engine answered with " + sys.argv[1] + ": " + json.load(sys.stdin)["content"].strip())' "$model_file" \
+          || { tail -20 /tmp/engine-check.log; exit 1; }
+        kill $engine; wait $engine || true
+        rm -f /tmp/engine-check.log
+      fi
+      systemctl enable ruvo.service ruvo-forward.service ruvo-issue.service
+      # Image hygiene: no SSH (nothing forwards to it and no account has a password), no shared SSH host keys or
+      # machine-id between imported copies, and cloud-init off so a user's boot doesn't wait for a seed disk.
+      # cloud-init tied the network to this build VM's MAC address; an imported copy can get a new one.
+      if [ -d /etc/netplan ]; then
+        rm -f /etc/netplan/*.yaml
+        printf 'network:\n  version: 2\n  ethernets:\n    wired:\n      match: {name: "en*"}\n      dhcp4: true\n' > /etc/netplan/90-ruvo.yaml
+        chmod 600 /etc/netplan/90-ruvo.yaml
+      fi
+      systemctl disable ssh.service ssh.socket 2>/dev/null || true
+      rm -f /etc/ssh/ssh_host_*
+      apt-get clean
+      rm -rf /var/lib/apt/lists/* /home/ruvo/.npm/_cacache /root/.npm /home/ruvo/.cache/ms-playwright/.links
+      touch /etc/cloud/cloud-init.disabled
+      truncate -s 0 /etc/machine-id
+      rm -f /var/lib/dbus/machine-id
+      echo "== provision done $(date -u +%FT%TZ)"
+      sync
+  - path: /etc/systemd/system/ruvo.service
+    content: |
+      [Unit]
+      Description=Ruvo
+      After=network-online.target
+      Wants=network-online.target
+      [Service]
+      User=ruvo
+      WorkingDirectory=/home/ruvo/ruvo
+      ExecStart=/usr/local/bin/node server/index.js
+      Restart=on-failure
+      RestartSec=5
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/ruvo-forward.service
+    content: |
+      [Unit]
+      Description=Forward port 4777 to Ruvo (which listens on 127.0.0.1:4778)
+      After=network-online.target
+      [Service]
+      ExecStart=/usr/bin/socat TCP-LISTEN:4777,fork,reuseaddr TCP:127.0.0.1:4778
+      Restart=always
+      DynamicUser=yes
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/ruvo-issue.service
+    content: |
+      [Unit]
+      Description=Show how to open Ruvo on the console
+      After=ruvo.service
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/ruvo-issue.sh
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/sbin/ruvo-issue.sh
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      # The VM's own console login screen says where Ruvo is and, until the owner deletes data/initial-password.txt
+      # (Ruvo makes it on its first start, so every imported copy gets its own), the first password. Only someone
+      # looking at this VM's window sees it; it is never written anywhere else.
+      F=/home/ruvo/ruvo/data/initial-password.txt
+      i=0; while [ ! -f "$F" ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
+      {
+        echo 'Ruvo OS (Debian \r)'
+        echo
+        echo 'Open Ruvo in the browser on your own PC: http://localhost:4777'
+        if [ -f "$F" ]; then
+          echo "First password: $(sed -n 2p "$F" | sed 's/\\/\\\\/g')"
+          echo 'Change it in Ruvo after signing in, then delete data/initial-password.txt to hide it here.'
+        fi
+        echo
+      } > /etc/issue
+      # The login prompt on tty1 is already up by now: redraw it with the new text.
+      systemctl restart getty@tty1.service || true
+runcmd:
+  - [ bash, -c, '/usr/local/sbin/ruvo-provision.sh && { grep -E "^v[0-9]|^Installed llama|^Libraries|^Engine answered|^Model|ready" /var/log/ruvo-provision.log > /dev/ttyS0; echo RUVO_PROVISION_OK > /dev/ttyS0; } ||{ echo RUVO_PROVISION_FAILED > /dev/ttyS0; tail -40 /var/log/ruvo-provision.log > /dev/ttyS0; }' ]
+power_state:
+  mode: poweroff
+  condition: true
+  timeout: 30
