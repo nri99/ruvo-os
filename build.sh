@@ -5,6 +5,10 @@
 #   RUVO_MODEL=4b|2b|9b|35b|none   the model inside the image (default 4b: runs on the CPU in 16 GB of RAM)
 #   NODE_VERSION=24.24.0           Node.js from nodejs.org (checksum checked)
 #   VBOXMANAGE=/path/VBoxManage    if it isn't on PATH (WSL finds the Windows one by itself)
+#   RUVO_PASSWORD_FILE=path        for your own builds: Ruvo's first password, read from this file (10+ characters:
+#                                  letters, digits, - and _). Without it each copy makes a random one and shows it
+#                                  on the VM's screen.
+#   RUVO_OVA=ruvo-os.ova           the file name in build/
 # Needs: curl, qemu-img and cloud-localds (Debian/Ubuntu: sudo apt install qemu-utils cloud-image-utils).
 #
 # How: a Debian cloud image boots once in a throwaway VM with a cloud-init seed disk (cloud-init/user-data). That boot
@@ -29,6 +33,13 @@ die() { printf 'build.sh: %s\n' "$*" >&2; exit 1; }
 
 case "$MODEL" in 4b|2b|9b|35b|none) ;; *) die "RUVO_MODEL must be 4b, 2b, 9b, 35b or none (got $MODEL)" ;; esac
 [[ "$NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "NODE_VERSION must look like 24.24.0"
+OVA="${RUVO_OVA:-ruvo-os.ova}"
+[[ "$OVA" =~ ^[A-Za-z0-9._-]+\.ova$ ]] || die "RUVO_OVA must be a plain file name ending in .ova"
+PASSWORD=""
+if [ -n "${RUVO_PASSWORD_FILE:-}" ]; then
+  PASSWORD="$(head -n 1 "$RUVO_PASSWORD_FILE" | tr -d '\r\n')" || die "can't read RUVO_PASSWORD_FILE"
+  [[ "$PASSWORD" =~ ^[A-Za-z0-9_-]{10,128}$ ]] || die "the password in RUVO_PASSWORD_FILE must be 10+ letters, digits, - or _"
+fi
 
 VBOX="${VBOXMANAGE:-}"
 if [ -z "$VBOX" ]; then
@@ -68,14 +79,16 @@ if vbox showvminfo "$VM" --machinereadable >/dev/null 2>&1; then
 fi
 vbox closemedium disk "$(hostfile ruvo-os.vdi)" >/dev/null 2>&1 || true
 vbox closemedium dvd "$(hostfile seed.iso)" >/dev/null 2>&1 || true
-rm -rf "$OUT/vm" "$OUT/ruvo-os.vdi" "$OUT/disk.qcow2" "$OUT/seed.iso" "$OUT/serial.log" "$OUT/ruvo-os.ova"
+rm -rf "$OUT/vm" "$OUT/ruvo-os.vdi" "$OUT/disk.qcow2" "$OUT/seed.iso" "$OUT/serial.log" "$OUT/$OVA"
 
 say "Disk (${DISK_MB} MB) and seed"
 cp "$OUT/$IMAGE" "$OUT/disk.qcow2"
 qemu-img resize -q "$OUT/disk.qcow2" "${DISK_MB}M"
 qemu-img convert -O vdi "$OUT/disk.qcow2" "$OUT/ruvo-os.vdi"
 rm "$OUT/disk.qcow2"
-sed -e "s/@RUVO_MODEL@/$MODEL/g" -e "s/@NODE_VERSION@/$NODE_VERSION/g" cloud-init/user-data > "$OUT/user-data"
+sed -e "s/@RUVO_MODEL@/$MODEL/g" -e "s/@NODE_VERSION@/$NODE_VERSION/g" -e "s/@RUVO_PASSWORD@/$PASSWORD/g" cloud-init/user-data > "$OUT/user-data"
+# The seed can hold the password: never left behind, whatever happens.
+trap 'rm -f "$OUT/user-data" "$OUT/seed.iso"' EXIT
 ! grep -q '@[A-Z_]*@' "$OUT/user-data" || die "a placeholder is left in user-data"
 cloud-localds "$OUT/seed.iso" "$OUT/user-data" cloud-init/meta-data
 
@@ -113,10 +126,10 @@ vbox storageattach "$VM" --storagectl SATA --port 1 --device 0 --medium none
 vbox closemedium dvd "$(hostfile seed.iso)" >/dev/null 2>&1 || true
 vbox modifyvm "$VM" --uart1 off --description "Ruvo OS: open http://localhost:4777 in your browser. The first password is shown in this VM's window." \
   --natpf1 "ruvo,tcp,127.0.0.1,4777,,4777"
-vbox export "$VM" -o "$(hostfile ruvo-os.ova)" --options manifest \
+vbox export "$VM" -o "$(hostfile "$OVA")" --options manifest \
   --vsys 0 --vmname "Ruvo OS" --product "Ruvo OS" --producturl "https://github.com/nri99/ruvo" \
   --description "Debian 13 with Ruvo, a local AI agent app. Open http://localhost:4777 after it starts."
 vbox unregistervm "$VM" --delete
 rm -f "$OUT/seed.iso" "$OUT/user-data"
-ls -lh "$OUT/ruvo-os.ova"
-say "Done: $OUT/ruvo-os.ova (import it in VirtualBox: File > Import Appliance)"
+ls -lh "$OUT/$OVA"
+say "Done: $OUT/$OVA (import it in VirtualBox: File > Import Appliance)"

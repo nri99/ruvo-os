@@ -24,7 +24,8 @@ vbox() { "$VBOX" "$@"; }
 CURL=curl; DEVNULL=/dev/null
 if [[ "$VBOX" == *.exe ]] && command -v curl.exe >/dev/null 2>&1; then CURL=curl.exe; DEVNULL=NUL; fi
 
-[ -f "$OUT/ruvo-os.ova" ] || die "no $OUT/ruvo-os.ova; run ./build.sh first"
+OVA="${RUVO_OVA:-ruvo-os.ova}"
+[ -f "$OUT/$OVA" ] || die "no $OUT/$OVA; run ./build.sh first"
 
 remove_vm() {
   if vbox showvminfo "$VM" --machinereadable >/dev/null 2>&1; then
@@ -38,7 +39,7 @@ remove_vm
 rm -rf "$OUT/test-vm"
 
 echo "== Importing"
-vbox import "$(hostfile ruvo-os.ova)" --vsys 0 --vmname "$VM" --basefolder "$(hostfile test-vm)" >/dev/null
+vbox import "$(hostfile "$OVA")" --vsys 0 --vmname "$VM" --basefolder "$(hostfile test-vm)" >/dev/null
 vbox modifyvm "$VM" --description "$VM_DESC" --natpf1 delete ruvo --natpf1 "ruvo,tcp,127.0.0.1,$PORT,,4777"
 [ -n "${TEST_KEEP:-}" ] || trap 'remove_vm' EXIT
 
